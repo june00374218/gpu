@@ -1,7 +1,0 @@
-bin/
-build
-gpgpu-sim/lib/
-*.out
-*.err
-build-*
-

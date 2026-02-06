@@ -1,0 +1,8 @@
+# DO NOT DELETE
+
+../build/release/trace_parser.o: /usr/include/math.h /usr/include/stdio.h
+../build/release/trace_parser.o: /usr/include/time.h /usr/include/features.h
+../build/release/trace_parser.o: /usr/include/stdc-predef.h
+../build/release/trace_parser.o: ../gpgpu-sim/src/gpgpu-sim/fast.h
+../build/release/trace_parser.o: trace_parser.h /usr/include/assert.h
+../build/release/trace_parser.o: /usr/include/stdlib.h /usr/include/alloca.h

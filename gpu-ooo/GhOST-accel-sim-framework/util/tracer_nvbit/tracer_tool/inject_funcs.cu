@@ -21,6 +21,8 @@ extern "C" __device__ __noinline__ void instrument_inst(
     int pred, int opcode_id, int32_t vpc, bool is_mem, uint64_t addr,
     int32_t width, int32_t desReg, int32_t srcReg1, int32_t srcReg2,
     int32_t srcReg3, int32_t srcReg4, int32_t srcReg5, int32_t srcNum,
+    int32_t predDstReg, int32_t predSrc1, int32_t predSrc2,
+    int32_t predSrc3, int32_t predSrc4, int32_t predSrc5, int32_t predSrcNum,
     uint64_t pchannel_dev, uint64_t ptotal_dynamic_instr_counter,
     uint64_t preported_dynamic_instr_counter, uint64_t pstop_report) {
 
@@ -69,6 +71,13 @@ extern "C" __device__ __noinline__ void instrument_inst(
   ma.numSrcs = srcNum;
   ma.active_mask = active_mask;
   ma.predicate_mask = predicate_mask;
+  ma.PredDst = predDstReg;
+  ma.PredSrcs[0] = predSrc1;
+  ma.PredSrcs[1] = predSrc2;
+  ma.PredSrcs[2] = predSrc3;
+  ma.PredSrcs[3] = predSrc4;
+  ma.PredSrcs[4] = predSrc5;
+  ma.numPredSrcs = predSrcNum;
   ma.sm_id = get_smid();
 
   /* first active lane pushes information on the channel */

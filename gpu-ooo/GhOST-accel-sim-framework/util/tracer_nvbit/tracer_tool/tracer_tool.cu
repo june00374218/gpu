@@ -28,7 +28,7 @@
 /* contains definition of the inst_trace_t structure */
 #include "common.h"
 
-#define TRACER_VERSION "3"
+#define TRACER_VERSION "4"
 
 /* Channel used to communicate from GPU to CPU receiving thread */
 #define CHANNEL_SIZE (1l << 20)
@@ -166,12 +166,17 @@ void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
       nvbit_add_call_arg_const_val32(instr, opcode_id);
       nvbit_add_call_arg_const_val32(instr, (int)instr->getOffset());
 
-      /* check all operands. For now, we ignore constant, TEX, predicates and
-       * unified registers. We only report vector regisers */
+      /* check all operands. We report vector registers and predicate registers.
+       * We still ignore constant, TEX, and unified registers. */
       int src_oprd[MAX_SRC];
       int srcNum = 0;
       int dst_oprd = -1;
       int mem_oper_idx = -1;
+
+      /* predicate register operands */
+      int pred_dst_oprd = -1;
+      int pred_src_oprd[MAX_SRC];
+      int predSrcNum = 0;
 
       /* find dst reg and handle the special case if the oprd[0] is mem (e.g.
        * store and RED)*/
@@ -183,28 +188,35 @@ void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
         src_oprd[0] = instr->getOperand(0)->u.mref.ra_num;
         mem_oper_idx = 0;
         srcNum++;
+      } else if (instr->getNumOperands() > 0 &&
+                 instr->getOperand(0)->type == InstrType::OperandType::PRED) {
+        pred_dst_oprd = instr->getOperand(0)->u.reg.num;
       }
 
-      // find src regs and mem
-      for (int i = 1; i < MAX_SRC; i++) {
-        if (i < instr->getNumOperands()) {
-          const InstrType::operand_t *op = instr->getOperand(i);
-          if (op->type == InstrType::OperandType::MREF) {
-            // mem is found
-            assert(srcNum < MAX_SRC);
-            src_oprd[srcNum] = instr->getOperand(i)->u.mref.ra_num;
-            srcNum++;
-            // TO DO: handle LDGSTS with two mem refs
-            assert(mem_oper_idx == -1); // ensure one memory operand per inst
-            mem_oper_idx++;
-          } else if (op->type == InstrType::OperandType::REG) {
-            // reg is found
-            assert(srcNum < MAX_SRC);
-            src_oprd[srcNum] = instr->getOperand(i)->u.reg.num;
-            srcNum++;
+      // find src regs, mem, and predicate sources
+      for (int i = 1; i < instr->getNumOperands(); i++) {
+        const InstrType::operand_t *op = instr->getOperand(i);
+        if (op->type == InstrType::OperandType::MREF) {
+          // mem is found
+          assert(srcNum < MAX_SRC);
+          src_oprd[srcNum] = instr->getOperand(i)->u.mref.ra_num;
+          srcNum++;
+          // TO DO: handle LDGSTS with two mem refs
+          assert(mem_oper_idx == -1); // ensure one memory operand per inst
+          mem_oper_idx++;
+        } else if (op->type == InstrType::OperandType::REG) {
+          // reg is found
+          assert(srcNum < MAX_SRC);
+          src_oprd[srcNum] = instr->getOperand(i)->u.reg.num;
+          srcNum++;
+        } else if (op->type == InstrType::OperandType::PRED) {
+          // predicate source is found
+          if (predSrcNum < MAX_SRC) {
+            pred_src_oprd[predSrcNum] = op->u.reg.num;
+            predSrcNum++;
           }
-          // skip anything else (constant and predicates)
         }
+        // skip anything else (constant, unified registers, etc.)
       }
 
       /* mem addresses info */
@@ -227,6 +239,16 @@ void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
         nvbit_add_call_arg_const_val32(instr, -1);
       }
       nvbit_add_call_arg_const_val32(instr, srcNum);
+
+      /* predicate reg info */
+      nvbit_add_call_arg_const_val32(instr, pred_dst_oprd);
+      for (int i = 0; i < predSrcNum; i++) {
+        nvbit_add_call_arg_const_val32(instr, pred_src_oprd[i]);
+      }
+      for (int i = predSrcNum; i < MAX_SRC; i++) {
+        nvbit_add_call_arg_const_val32(instr, -1);
+      }
+      nvbit_add_call_arg_const_val32(instr, predSrcNum);
 
       /* add pointer to channel_dev and other counters*/
       nvbit_add_call_arg_const_val64(instr, (uint64_t)&channel_dev);
@@ -590,6 +612,22 @@ void *recv_thread_fun(void *) {
         }
         fprintf(resultsFile, "%04x ", ma->vpc); // Print the virtual PC
         fprintf(resultsFile, "%08x ", ma->active_mask & ma->predicate_mask);
+
+        // Print predicate register info (v4 format)
+        if (ma->PredDst >= 0)
+          fprintf(resultsFile, "P%d ", ma->PredDst);
+        else
+          fprintf(resultsFile, "-1 ");
+
+        unsigned pred_src_count = 0;
+        for (int s = 0; s < MAX_SRC; s++)
+          if (ma->PredSrcs[s] >= 0)
+            pred_src_count++;
+        fprintf(resultsFile, "%d ", pred_src_count);
+        for (int s = 0; s < MAX_SRC; s++)
+          if (ma->PredSrcs[s] >= 0)
+            fprintf(resultsFile, "P%d ", ma->PredSrcs[s]);
+
         if (ma->GPRDst >= 0) {
           fprintf(resultsFile, "1 ");
           fprintf(resultsFile, "R%d ", ma->GPRDst);

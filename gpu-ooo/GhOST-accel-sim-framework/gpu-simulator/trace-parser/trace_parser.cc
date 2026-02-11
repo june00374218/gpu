@@ -29,7 +29,13 @@ void split(const std::string &str, std::vector<std::string> &cont,
   }
 }
 
-inst_trace_t::inst_trace_t() { memadd_info = NULL; }
+inst_trace_t::inst_trace_t() {
+  memadd_info = NULL;
+  pred_dst = -1;
+  pred_srcs_num = 0;
+  for (int i = 0; i < MAX_SRC; i++)
+    pred_src[i] = -1;
+}
 
 inst_trace_t::~inst_trace_t() {
   if (memadd_info != NULL) delete memadd_info;
@@ -147,6 +153,23 @@ bool inst_trace_t::parse_from_string(std::string trace,
   ss >> std::hex >> mask;
 
   std::bitset<WARP_SIZE> mask_bits(mask);
+
+  // Parse predicate register info (v4+ format)
+  if (trace_version >= 4) {
+    ss >> temp;
+    if (temp[0] == 'P') {
+      sscanf(temp.c_str(), "P%d", &pred_dst);
+    } else {
+      pred_dst = -1;  // "-1" token means no predicate destination
+    }
+
+    ss >> std::dec >> pred_srcs_num;
+    assert(pred_srcs_num <= MAX_SRC);
+    for (unsigned i = 0; i < pred_srcs_num; ++i) {
+      ss >> temp;
+      sscanf(temp.c_str(), "P%d", &pred_src[i]);
+    }
+  }
 
   ss >> std::dec >> reg_dsts_num;
   assert(reg_dsts_num <= MAX_DST);

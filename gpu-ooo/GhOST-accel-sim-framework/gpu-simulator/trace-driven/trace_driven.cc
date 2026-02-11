@@ -178,7 +178,16 @@ bool trace_warp_inst_t::parse_from_trace_struct(
   is_vectorout = 0;
   ar1 = 0;
   ar2 = 0;
-  pred = 0; // ISHITA ADDED
+
+  // Map predicate source register to pred field for guard predicate tracking.
+  // Predicate registers P0-P7 are mapped to unique IDs 512-519 to avoid
+  // collision with general-purpose registers R0-R255 (which are stored as 1-256).
+  if (trace.pred_srcs_num > 0 && trace.pred_src[0] >= 0) {
+    pred = 512 + trace.pred_src[0];
+  } else {
+    pred = 0;
+  }
+
   memory_op = no_memory_op;
   data_size = 0;
   op = ALU_OP;
@@ -263,11 +272,34 @@ bool trace_warp_inst_t::parse_from_trace_struct(
     arch_reg.dst[m] = trace.reg_dest[m] + 1;
   }
 
+  // Add predicate destination to out[] for scoreboard reservation
+  // Predicate registers P0-P7 are mapped to IDs 512-519
+  if (trace.pred_dst >= 0) {
+    assert(outcount < MAX_OUTPUT_VALUES);
+    out[outcount] = 512 + trace.pred_dst;
+    arch_reg.dst[outcount] = 512 + trace.pred_dst;
+    outcount++;
+    num_regs++;
+    num_operands++;
+  }
+
   incount = trace.reg_srcs_num;
   for (unsigned m = 0; m < trace.reg_srcs_num; ++m) {
     in[m] = trace.reg_src[m] + 1;  // Increment by one because GPGPU-sim starts
                                    // from R1, while SASS starts from R0
     arch_reg.src[m] = trace.reg_src[m] + 1;
+  }
+
+  // Add predicate sources to in[] for dependency tracking
+  for (unsigned m = 0; m < trace.pred_srcs_num; ++m) {
+    if (trace.pred_src[m] >= 0) {
+      assert(incount < MAX_INPUT_VALUES);
+      in[incount] = 512 + trace.pred_src[m];
+      arch_reg.src[incount] = 512 + trace.pred_src[m];
+      incount++;
+      num_regs++;
+      num_operands++;
+    }
   }
 
   // fill latency and initl

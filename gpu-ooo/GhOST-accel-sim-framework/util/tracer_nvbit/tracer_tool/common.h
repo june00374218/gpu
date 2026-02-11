@@ -28,5 +28,8 @@ typedef struct {
   int32_t width;
   uint32_t active_mask;
   uint32_t predicate_mask;
+  int32_t PredDst;
+  int32_t PredSrcs[MAX_SRC];
+  int32_t numPredSrcs;
 
 } inst_trace_t;

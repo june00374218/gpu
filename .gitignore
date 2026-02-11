@@ -10,6 +10,9 @@
 !/gpu-ooo/GhOST-accel-sim-framework/
 /gpu-ooo/GhOST-accel-sim-framework/*
 !/gpu-ooo/GhOST-accel-sim-framework/gpu-simulator/
+!/gpu-ooo/GhOST-accel-sim-framework/gpu-simulator-LOOG/
+!/gpu-ooo/GhOST-accel-sim-framework/util/
+
 
 # 4. 두 번째 목표: simulator-remodeled 내부의 gpu-simulator
 !/modern-gpu-arch/
@@ -19,3 +22,4 @@
 !/modern-gpu-arch/modern-gpu-simulator-micro-2025/simulator-remodeled/
 /modern-gpu-arch/modern-gpu-simulator-micro-2025/simulator-remodeled/*
 !/modern-gpu-arch/modern-gpu-simulator-micro-2025/simulator-remodeled/gpu-simulator/
+!/modern-gpu-arch/modern-gpu-simulator-micro-2025/simulator-remodeled/util/

@@ -33,8 +33,7 @@ inst_trace_t::inst_trace_t() {
   memadd_info = NULL;
   pred_dst = -1;
   pred_srcs_num = 0;
-  for (int i = 0; i < MAX_SRC; i++)
-    pred_src[i] = -1;
+  for (int i = 0; i < MAX_SRC; i++) pred_src[i] = -1;
 }
 
 inst_trace_t::~inst_trace_t() {

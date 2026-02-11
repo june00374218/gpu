@@ -1,11 +1,8 @@
 /* Author1: Mahmoud Khairy, abdallm@purdue.com - 2019 */
 /* Author2: Jason Shen, shen203@purdue.edu - 2019 */
+/* NVBit 1.7 port with predicate register tracking */
 
 #include <stdint.h>
-
-static __managed__ uint64_t total_dynamic_instr_counter = 0;
-static __managed__ uint64_t reported_dynamic_instr_counter = 0;
-static __managed__ bool stop_report = false;
 
 /* information collected in the instrumentation function and passed
  * on the channel from the GPU to the CPU */
@@ -31,5 +28,13 @@ typedef struct {
   int32_t PredDst;
   int32_t PredSrcs[MAX_SRC];
   int32_t numPredSrcs;
-
 } inst_trace_t;
+
+/* Device-accessible tool state — allocated via cudaMallocManaged.
+ * A pointer to this struct is passed to the inject function to avoid
+ * multiple uint64_t pointer arguments (saves registers). */
+typedef struct {
+  uint64_t total_dynamic_instr_counter;
+  uint64_t reported_dynamic_instr_counter;
+  bool stop_report;
+} dev_tool_state_t;

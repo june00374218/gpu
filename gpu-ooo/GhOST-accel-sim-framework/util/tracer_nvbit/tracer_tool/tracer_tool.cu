@@ -1,8 +1,8 @@
 /* Author1: Mahmoud Khairy, abdallm@purdue.com - 2019 */
 /* Author2: Jason Shen, shen203@purdue.edu - 2019 */
+/* NVBit 1.7 port with predicate register tracking */
 
 #include <algorithm>
-#include <assert.h>
 #include <bitset>
 #include <inttypes.h>
 #include <iostream>
@@ -14,8 +14,10 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
 /* every tool needs to include this once */
 #include "nvbit_tool.h"
 
@@ -32,19 +34,28 @@
 
 /* Channel used to communicate from GPU to CPU receiving thread */
 #define CHANNEL_SIZE (1l << 20)
-static __managed__ ChannelDev channel_dev;
-static ChannelHost channel_host;
 
-/* receiving thread and its control variables */
-pthread_t recv_thread;
-volatile bool recv_thread_started = false;
-volatile bool recv_thread_receiving = false;
+/* ---- NVBit 1.7 per-context state ---- */
+enum class RecvThreadState { WORKING, STOP, FINISHED };
+
+struct CTXstate {
+  int id;
+  ChannelDev *channel_dev;
+  ChannelHost channel_host;
+  volatile RecvThreadState recv_thread_done = RecvThreadState::STOP;
+  volatile bool recv_thread_receiving = false;
+  dev_tool_state_t *tool_state;  /* cudaMallocManaged */
+};
+
+/* lock */
+pthread_mutex_t mutex;
+
+/* map to store context state */
+std::unordered_map<CUcontext, CTXstate *> ctx_state_map;
 
 /* skip flag used to avoid re-entry on the nvbit_callback when issuing
  * flush_channel kernel call */
 bool skip_flag = false;
-
-/* global control variables for this tool */
 uint32_t instr_begin_interval = 0;
 uint32_t instr_end_interval = UINT32_MAX;
 int verbose = 0;
@@ -107,6 +118,12 @@ void nvbit_at_init() {
   if (active_from_start == 0) {
     active_region = false;
   }
+
+  /* set mutex as recursive */
+  pthread_mutexattr_t attr;
+  pthread_mutexattr_init(&attr);
+  pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&mutex, &attr);
 }
 
 /* Set used to avoid re-instrumenting the same functions multiple times */
@@ -115,6 +132,8 @@ std::unordered_set<CUfunction> already_instrumented;
 /* instrument each memory instruction adding a call to the above instrumentation
  * function */
 void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
+  assert(ctx_state_map.find(ctx) != ctx_state_map.end());
+  CTXstate *ctx_state = ctx_state_map[ctx];
 
   std::vector<CUfunction> related_functions =
       nvbit_get_related_functions(ctx, func);
@@ -132,7 +151,8 @@ void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
 
     const std::vector<Instr *> &instrs = nvbit_get_instrs(ctx, f);
     if (verbose) {
-      printf("Inspecting function %s at address 0x%lx\n", nvbit_get_func_name(ctx, f), nvbit_get_func_addr(f), true);
+      printf("Inspecting function %s at address 0x%lx\n",
+             nvbit_get_func_name(ctx, f), nvbit_get_func_addr(ctx, f));
     }
 
     uint32_t cnt = 0;
@@ -155,122 +175,121 @@ void instrument_function_if_needed(CUcontext ctx, CUfunction func) {
 
       int opcode_id = opcode_to_id_map[instr->getOpcode()];
 
-      /* insert call to the instrumentation function with its
-       * arguments */
-      nvbit_insert_call(instr, "instrument_inst", IPOINT_BEFORE);
-
-      /* pass predicate value */
-      nvbit_add_call_arg_guard_pred_val(instr);
-
-      /* send opcode and pc */
-      nvbit_add_call_arg_const_val32(instr, opcode_id);
-      nvbit_add_call_arg_const_val32(instr, (int)instr->getOffset());
-
-      /* check all operands. We report vector registers and predicate registers.
-       * We still ignore constant, TEX, and unified registers. */
+      /* --- operand analysis --- */
       int src_oprd[MAX_SRC];
       int srcNum = 0;
       int dst_oprd = -1;
       int mem_oper_idx = -1;
 
-      /* predicate register operands */
-      int pred_dst_oprd = -1;
-      int pred_src_oprd[MAX_SRC];
+      /* predicate operand analysis */
+      int pred_dst = -1;
+      int pred_src[MAX_SRC];
       int predSrcNum = 0;
+      for (int i = 0; i < MAX_SRC; i++) pred_src[i] = -1;
 
-      /* find dst reg and handle the special case if the oprd[0] is mem (e.g.
-       * store and RED)*/
-      if (instr->getNumOperands() > 0 &&
-          instr->getOperand(0)->type == InstrType::OperandType::REG)
-        dst_oprd = instr->getOperand(0)->u.reg.num;
-      else if (instr->getNumOperands() > 0 &&
-               instr->getOperand(0)->type == InstrType::OperandType::MREF) {
-        src_oprd[0] = instr->getOperand(0)->u.mref.ra_num;
-        mem_oper_idx = 0;
-        srcNum++;
-      } else if (instr->getNumOperands() > 0 &&
-                 instr->getOperand(0)->type == InstrType::OperandType::PRED) {
-        pred_dst_oprd = instr->getOperand(0)->u.reg.num;
+      /* find dst reg: handle special case if oprd[0] is mem (store/RED) */
+      if (instr->getNumOperands() > 0) {
+        const InstrType::operand_t *op0 = instr->getOperand(0);
+        if (op0->type == InstrType::OperandType::REG) {
+          dst_oprd = op0->u.reg.num;
+        } else if (op0->type == InstrType::OperandType::MREF) {
+          src_oprd[srcNum++] = op0->u.mref.ra_num;
+          mem_oper_idx = 0;
+        } else if (op0->type == InstrType::OperandType::PRED) {
+          pred_dst = op0->u.reg.num;
+        }
       }
 
-      // find src regs, mem, and predicate sources
+      /* find src regs, mem, and predicates (operands 1..N) */
       for (int i = 1; i < instr->getNumOperands(); i++) {
         const InstrType::operand_t *op = instr->getOperand(i);
         if (op->type == InstrType::OperandType::MREF) {
-          // mem is found
-          assert(srcNum < MAX_SRC);
-          src_oprd[srcNum] = instr->getOperand(i)->u.mref.ra_num;
-          srcNum++;
-          // TO DO: handle LDGSTS with two mem refs
-          assert(mem_oper_idx == -1); // ensure one memory operand per inst
-          mem_oper_idx++;
+          if (srcNum < MAX_SRC) {
+            src_oprd[srcNum++] = op->u.mref.ra_num;
+          }
+          if (mem_oper_idx == -1) mem_oper_idx = 0;
         } else if (op->type == InstrType::OperandType::REG) {
-          // reg is found
-          assert(srcNum < MAX_SRC);
-          src_oprd[srcNum] = instr->getOperand(i)->u.reg.num;
-          srcNum++;
+          if (srcNum < MAX_SRC) {
+            src_oprd[srcNum++] = op->u.reg.num;
+          }
         } else if (op->type == InstrType::OperandType::PRED) {
-          // predicate source is found
           if (predSrcNum < MAX_SRC) {
-            pred_src_oprd[predSrcNum] = op->u.reg.num;
-            predSrcNum++;
+            pred_src[predSrcNum++] = op->u.reg.num;
           }
         }
-        // skip anything else (constant, unified registers, etc.)
       }
 
-      /* mem addresses info */
+      /* pack predicate info: bits[3:0]=dst, [7:4]=srcNum,
+       * [11:8]..[27:24]=src1..src5; 0xF means -1/none */
+      int32_t pred_packed = 0;
+      pred_packed |= (pred_dst >= 0 ? (pred_dst & 0xF) : 0xF);
+      pred_packed |= ((predSrcNum & 0xF) << 4);
+      for (int i = 0; i < MAX_SRC; i++) {
+        int32_t v = (i < predSrcNum && pred_src[i] >= 0) ?
+                    (pred_src[i] & 0xF) : 0xF;
+        pred_packed |= (v << (8 + i * 4));
+      }
+
+      /* --- insert instrumentation call (15 params max due to NVBit 1.7
+       * mref_addr64 limit on sm_86) --- */
+      nvbit_insert_call(instr, "instrument_inst", IPOINT_BEFORE);
+
+      /* 1. pass predicate value */
+      nvbit_add_call_arg_guard_pred_val(instr);
+
+      /* 2. send opcode id */
+      nvbit_add_call_arg_const_val32(instr, opcode_id);
+
+      /* 3. send vpc (instruction offset) */
+      nvbit_add_call_arg_const_val32(instr, (int)instr->getOffset());
+
+      /* 4. mem address (mref_addr64 for mem, const 0 for non-mem) */
+      /* 5. width (>0 for mem instructions, 0 for non-mem; replaces is_mem) */
       if (mem_oper_idx >= 0) {
-        nvbit_add_call_arg_const_val32(instr, 1);
         nvbit_add_call_arg_mref_addr64(instr, 0);
         nvbit_add_call_arg_const_val32(instr, (int)instr->getSize());
       } else {
+        nvbit_add_call_arg_const_val64(instr, 0);
         nvbit_add_call_arg_const_val32(instr, 0);
-        nvbit_add_call_arg_const_val64(instr, -1);
-        nvbit_add_call_arg_const_val32(instr, -1);
       }
 
-      /* reg info */
+      /* 6. dst reg */
       nvbit_add_call_arg_const_val32(instr, dst_oprd);
+
+      /* 7-11. src regs */
       for (int i = 0; i < srcNum; i++) {
         nvbit_add_call_arg_const_val32(instr, src_oprd[i]);
       }
       for (int i = srcNum; i < MAX_SRC; i++) {
         nvbit_add_call_arg_const_val32(instr, -1);
       }
+
+      /* 12. src count */
       nvbit_add_call_arg_const_val32(instr, srcNum);
 
-      /* predicate reg info */
-      nvbit_add_call_arg_const_val32(instr, pred_dst_oprd);
-      for (int i = 0; i < predSrcNum; i++) {
-        nvbit_add_call_arg_const_val32(instr, pred_src_oprd[i]);
-      }
-      for (int i = predSrcNum; i < MAX_SRC; i++) {
-        nvbit_add_call_arg_const_val32(instr, -1);
-      }
-      nvbit_add_call_arg_const_val32(instr, predSrcNum);
+      /* 13. predicate packed info */
+      nvbit_add_call_arg_const_val32(instr, pred_packed);
 
-      /* add pointer to channel_dev and other counters*/
-      nvbit_add_call_arg_const_val64(instr, (uint64_t)&channel_dev);
-      nvbit_add_call_arg_const_val64(instr,
-                                     (uint64_t)&total_dynamic_instr_counter);
-      nvbit_add_call_arg_const_val64(instr,
-                                     (uint64_t)&reported_dynamic_instr_counter);
-      nvbit_add_call_arg_const_val64(instr, (uint64_t)&stop_report);
+      /* 14. pointer to channel_dev */
+      nvbit_add_call_arg_const_val64(instr, (uint64_t)ctx_state->channel_dev);
+
+      /* 15. pointer to tool_state */
+      nvbit_add_call_arg_const_val64(instr, (uint64_t)ctx_state->tool_state);
+
       cnt++;
     }
   }
 }
 
-__global__ void flush_channel() {
+__global__ void flush_channel(ChannelDev *ch_dev) {
   /* push memory access with negative cta id to communicate the kernel is
    * completed */
   inst_trace_t ma;
   ma.cta_id_x = -1;
-  channel_dev.push(&ma, sizeof(inst_trace_t));
+  ch_dev->push(&ma, sizeof(inst_trace_t));
 
   /* flush channel */
-  channel_dev.flush();
+  ch_dev->flush();
 }
 
 static FILE *resultsFile = NULL;
@@ -287,6 +306,9 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
 
   if (skip_flag)
     return;
+
+  assert(ctx_state_map.find(ctx) != ctx_state_map.end());
+  CTXstate *ctx_state = ctx_state_map[ctx];
 
   if (first_call == true) {
 
@@ -377,16 +399,16 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
 
       if (active_region) {
         nvbit_enable_instrumented(ctx, p->f, true);
-        stop_report = false;
+        ctx_state->tool_state->stop_report = false;
       } else {
         nvbit_enable_instrumented(ctx, p->f, false);
-        stop_report = true;
+        ctx_state->tool_state->stop_report = true;
       }
 
       char buffer[1024];
       sprintf(buffer, std::string(traces_location+"/kernel-%d.trace").c_str(), kernelid);
 
-      if (!stop_report) {
+      if (!ctx_state->tool_state->stop_report) {
         resultsFile = fopen(buffer, "w");
 
         printf("Writing results to %s\n", buffer);
@@ -421,7 +443,7 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
       kernelsFile = fopen(kernelslist_location.c_str(), "a");
       // This will be a relative path to the traces file
       sprintf(buffer,"kernel-%d.trace", kernelid);
-      if (!stop_report) {
+      if (!ctx_state->tool_state->stop_report) {
         fprintf(kernelsFile, buffer);
         fprintf(kernelsFile, "\n");
       }
@@ -439,12 +461,19 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
       fclose(statsFile);
 
       kernelid++;
-      recv_thread_receiving = true;
+      ctx_state->recv_thread_receiving = true;
 
     } else {
       /* make sure current kernel is completed */
       cudaDeviceSynchronize();
-      assert(cudaGetLastError() == cudaSuccess);
+      {
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+          fprintf(stderr, "CUDA error after kernel sync: %s (%d)\n",
+                  cudaGetErrorString(err), (int)err);
+        }
+        assert(err == cudaSuccess);
+      }
 
       /* make sure we prevent re-entry on the nvbit_callback when issuing
        * the flush_channel kernel */
@@ -452,26 +481,33 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
 
       /* issue flush of channel so we are sure all the memory accesses
        * have been pushed */
-      flush_channel<<<1, 1>>>();
+      flush_channel<<<1, 1>>>(ctx_state->channel_dev);
       cudaDeviceSynchronize();
-      assert(cudaGetLastError() == cudaSuccess);
+      {
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+          fprintf(stderr, "CUDA error after flush_channel: %s (%d)\n",
+                  cudaGetErrorString(err), (int)err);
+        }
+        assert(err == cudaSuccess);
+      }
 
       /* unset the skip flag */
       skip_flag = false;
 
       /* wait here until the receiving thread has not finished with the
        * current kernel */
-      while (recv_thread_receiving) {
+      while (ctx_state->recv_thread_receiving) {
         pthread_yield();
       }
 
       unsigned total_insts_per_kernel =
-          total_dynamic_instr_counter - old_total_insts;
-      old_total_insts = total_dynamic_instr_counter;
+          ctx_state->tool_state->total_dynamic_instr_counter - old_total_insts;
+      old_total_insts = ctx_state->tool_state->total_dynamic_instr_counter;
 
       unsigned reported_insts_per_kernel =
-          reported_dynamic_instr_counter - old_total_reported_insts;
-      old_total_reported_insts = reported_dynamic_instr_counter;
+          ctx_state->tool_state->reported_dynamic_instr_counter - old_total_reported_insts;
+      old_total_reported_insts = ctx_state->tool_state->reported_dynamic_instr_counter;
 
       statsFile = fopen(stats_location.c_str(), "a");
       fprintf(statsFile, "%d,%d", total_insts_per_kernel,
@@ -479,7 +515,7 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid,
       fprintf(statsFile, "\n");
       fclose(statsFile);
 
-      if (!stop_report)
+      if (!ctx_state->tool_state->stop_report)
         fclose(resultsFile);
 
       if (active_from_start && dynamic_kernel_limit_end && kernelid > dynamic_kernel_limit_end)
@@ -584,21 +620,28 @@ void base_delta_compress(const uint64_t *addrs, const std::bitset<32> &mask,
   }
 }
 
-void *recv_thread_fun(void *) {
+void *recv_thread_fun(void *args) {
+  CUcontext ctx = (CUcontext)args;
+
+  pthread_mutex_lock(&mutex);
+  assert(ctx_state_map.find(ctx) != ctx_state_map.end());
+  CTXstate *ctx_state = ctx_state_map[ctx];
+  ChannelHost *ch_host = &ctx_state->channel_host;
+  pthread_mutex_unlock(&mutex);
+
   char *recv_buffer = (char *)malloc(CHANNEL_SIZE);
 
-  while (recv_thread_started) {
+  while (ctx_state->recv_thread_done == RecvThreadState::WORKING) {
     uint32_t num_recv_bytes = 0;
-    if (recv_thread_receiving &&
-        (num_recv_bytes = channel_host.recv(recv_buffer, CHANNEL_SIZE)) > 0) {
+    if (ctx_state->recv_thread_receiving &&
+        (num_recv_bytes = ch_host->recv(recv_buffer, CHANNEL_SIZE)) > 0) {
       uint32_t num_processed_bytes = 0;
       while (num_processed_bytes < num_recv_bytes) {
         inst_trace_t *ma = (inst_trace_t *)&recv_buffer[num_processed_bytes];
 
-        /* when we get this cta_id_x it means the kernel has completed
-         */
+        /* when we get this cta_id_x it means the kernel has completed */
         if (ma->cta_id_x == -1) {
-          recv_thread_receiving = false;
+          ctx_state->recv_thread_receiving = false;
           break;
         }
 
@@ -681,7 +724,7 @@ void *recv_thread_fun(void *) {
             // base + delta format
             fprintf(resultsFile, "%u 0x%llx ", address_format::base_delta,
                     base_addr);
-            for (int s = 0; s < deltas.size(); s++) {
+            for (int s = 0; s < (int)deltas.size(); s++) {
               fprintf(resultsFile, "%lld ", deltas[s]);
             }
           } else {
@@ -703,18 +746,58 @@ void *recv_thread_fun(void *) {
     }
   }
   free(recv_buffer);
+  ctx_state->recv_thread_done = RecvThreadState::FINISHED;
   return NULL;
 }
 
+void init_context_state(CUcontext ctx) {
+  CTXstate *ctx_state = ctx_state_map[ctx];
+  ctx_state->recv_thread_done = RecvThreadState::WORKING;
+
+  /* allocate channel_dev and tool_state via cudaMallocManaged */
+  cudaMallocManaged(&ctx_state->channel_dev, sizeof(ChannelDev));
+  cudaMallocManaged(&ctx_state->tool_state, sizeof(dev_tool_state_t));
+  ctx_state->tool_state->total_dynamic_instr_counter = 0;
+  ctx_state->tool_state->reported_dynamic_instr_counter = 0;
+  ctx_state->tool_state->stop_report = false;
+
+  ctx_state->channel_host.init((int)ctx_state_map.size() - 1, CHANNEL_SIZE,
+                               ctx_state->channel_dev, recv_thread_fun, ctx);
+  nvbit_set_tool_pthread(ctx_state->channel_host.get_thread());
+}
+
 void nvbit_at_ctx_init(CUcontext ctx) {
-  recv_thread_started = true;
-  channel_host.init(0, CHANNEL_SIZE, &channel_dev, NULL);
-  pthread_create(&recv_thread, NULL, recv_thread_fun, NULL);
+  pthread_mutex_lock(&mutex);
+  assert(ctx_state_map.find(ctx) == ctx_state_map.end());
+  CTXstate *ctx_state = new CTXstate;
+  ctx_state_map[ctx] = ctx_state;
+  pthread_mutex_unlock(&mutex);
+}
+
+void nvbit_tool_init(CUcontext ctx) {
+  pthread_mutex_lock(&mutex);
+  assert(ctx_state_map.find(ctx) != ctx_state_map.end());
+  init_context_state(ctx);
+  pthread_mutex_unlock(&mutex);
 }
 
 void nvbit_at_ctx_term(CUcontext ctx) {
-  if (recv_thread_started) {
-    recv_thread_started = false;
-    pthread_join(recv_thread, NULL);
-  }
+  pthread_mutex_lock(&mutex);
+  skip_flag = true;
+
+  assert(ctx_state_map.find(ctx) != ctx_state_map.end());
+  CTXstate *ctx_state = ctx_state_map[ctx];
+
+  /* Notify receiver thread and wait for it to finish */
+  ctx_state->recv_thread_done = RecvThreadState::STOP;
+  while (ctx_state->recv_thread_done != RecvThreadState::FINISHED)
+    ;
+
+  ctx_state->channel_host.destroy(false);
+  cudaFree(ctx_state->channel_dev);
+  cudaFree(ctx_state->tool_state);
+
+  skip_flag = false;
+  delete ctx_state;
+  pthread_mutex_unlock(&mutex);
 }

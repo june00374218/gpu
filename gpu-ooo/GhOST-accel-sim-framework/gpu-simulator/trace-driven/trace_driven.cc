@@ -178,16 +178,8 @@ bool trace_warp_inst_t::parse_from_trace_struct(
   is_vectorout = 0;
   ar1 = 0;
   ar2 = 0;
-
-  // Map predicate source register to pred field for guard predicate tracking.
-  // Predicate registers P0-P7 are mapped to unique IDs 512-519 to avoid
-  // collision with general-purpose registers R0-R255 (which are stored as 1-256).
-  if (trace.pred_srcs_num > 0 && trace.pred_src[0] >= 0) {
-    pred = 512 + trace.pred_src[0];
-  } else {
-    pred = 0;
-  }
-
+  // Guard predicate: keep pred=0. Predicate data deps tracked via in[]/out[].
+  pred = 0;
   memory_op = no_memory_op;
   data_size = 0;
   op = ALU_OP;
@@ -272,9 +264,9 @@ bool trace_warp_inst_t::parse_from_trace_struct(
     arch_reg.dst[m] = trace.reg_dest[m] + 1;
   }
 
-  // Add predicate destination to out[] for scoreboard reservation
-  // Predicate registers P0-P7 are mapped to IDs 512-519
-  if (trace.pred_dst >= 0) {
+  // Add predicate destination to out[] for scoreboard reservation.
+  // Predicate registers P0-P6 mapped to IDs 512-518. P7 (PT) is filtered.
+  if (trace.pred_dst >= 0 && trace.pred_dst != 7) {
     assert(outcount < MAX_OUTPUT_VALUES);
     out[outcount] = 512 + trace.pred_dst;
     arch_reg.dst[outcount] = 512 + trace.pred_dst;
@@ -290,9 +282,10 @@ bool trace_warp_inst_t::parse_from_trace_struct(
     arch_reg.src[m] = trace.reg_src[m] + 1;
   }
 
-  // Add predicate sources to in[] for dependency tracking
+  // Add predicate sources to in[] for dependency tracking.
+  // P7 (PT = always true) is filtered out.
   for (unsigned m = 0; m < trace.pred_srcs_num; ++m) {
-    if (trace.pred_src[m] >= 0) {
+    if (trace.pred_src[m] >= 0 && trace.pred_src[m] != 7) {
       assert(incount < MAX_INPUT_VALUES);
       in[incount] = 512 + trace.pred_src[m];
       arch_reg.src[incount] = 512 + trace.pred_src[m];

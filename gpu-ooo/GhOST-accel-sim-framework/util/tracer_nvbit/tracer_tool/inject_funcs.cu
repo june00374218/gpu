@@ -1,5 +1,6 @@
 /* Author1: Mahmoud Khairy, abdallm@purdue.com - 2019 */
 /* Author2: Jason Shen, shen203@purdue.edu - 2019 */
+/* NVBit 1.7 port with predicate register tracking */
 
 #include <cstdarg>
 #include <stdint.h>
@@ -13,35 +14,51 @@
 /* contains definition of the inst_trace_t structure */
 #include "common.h"
 
-/* Instrumentation function that we want to inject, please note the use of
- *  extern "C" __device__ __noinline__
- *    To prevent "dead"-code elimination by the compiler.
+/* Instrumentation function injected before each instruction.
+ *
+ * NVBit 1.7 constraints:
+ *   - Max 24 registers (-maxrregcount=24)
+ *   - No printf() or assert() allowed
+ *   - Max 15 parameters when using mref_addr64 (NVBit 1.7.5 limitation on
+ *     sm_86). Parameter `is_mem` was merged into `width` to fit this limit:
+ *     width > 0 ↔ memory instruction.
+ *
+ * Predicate register info is packed into a single int32_t:
+ *   bits [3:0]   = predDstReg (0-7, or 0xF for -1/none)
+ *   bits [7:4]   = predSrcNum (0-5)
+ *   bits [11:8]  = predSrc1 (0-7, or 0xF for -1)
+ *   bits [15:12] = predSrc2
+ *   bits [19:16] = predSrc3
+ *   bits [23:20] = predSrc4
+ *   bits [27:24] = predSrc5
  */
 extern "C" __device__ __noinline__ void instrument_inst(
-    int pred, int opcode_id, int32_t vpc, bool is_mem, uint64_t addr,
-    int32_t width, int32_t desReg, int32_t srcReg1, int32_t srcReg2,
-    int32_t srcReg3, int32_t srcReg4, int32_t srcReg5, int32_t srcNum,
-    int32_t predDstReg, int32_t predSrc1, int32_t predSrc2,
-    int32_t predSrc3, int32_t predSrc4, int32_t predSrc5, int32_t predSrcNum,
-    uint64_t pchannel_dev, uint64_t ptotal_dynamic_instr_counter,
-    uint64_t preported_dynamic_instr_counter, uint64_t pstop_report) {
+    int32_t pred, int32_t opcode_id, int32_t vpc,
+    uint64_t addr, int32_t width,
+    int32_t desReg,
+    int32_t srcReg1, int32_t srcReg2, int32_t srcReg3,
+    int32_t srcReg4, int32_t srcReg5,
+    int32_t srcNum, int32_t pred_info_packed,
+    uint64_t pchannel_dev, uint64_t ptool_state) {
 
-  const int active_mask = __ballot_sync(__activemask(), 1);
-  const int predicate_mask = __ballot_sync(__activemask(), pred);
+  const unsigned active_mask = __activemask();
+  const unsigned predicate_mask = __ballot_sync(active_mask, pred);
   const int laneid = get_laneid();
   const int first_laneid = __ffs(active_mask) - 1;
 
-  if ((*((bool *)pstop_report))) {
+  dev_tool_state_t *ts = (dev_tool_state_t *)ptool_state;
+
+  if (ts->stop_report) {
     if (first_laneid == laneid) {
-      atomicAdd((unsigned long long *)ptotal_dynamic_instr_counter, 1);
-      return;
+      atomicAdd((unsigned long long *)&ts->total_dynamic_instr_counter, 1);
     }
+    return;
   }
 
   inst_trace_t ma;
 
-  if (is_mem) {
-    /* collect memory address information */
+  /* width > 0 means memory instruction (is_mem merged into width) */
+  if (width > 0) {
     for (int i = 0; i < 32; i++) {
       ma.addrs[i] = __shfl_sync(active_mask, addr, i);
     }
@@ -52,9 +69,9 @@ extern "C" __device__ __noinline__ void instrument_inst(
   }
 
   int4 cta = get_ctaid();
-  int uniqe_threadId = threadIdx.z * blockDim.y * blockDim.x +
-                       threadIdx.y * blockDim.x + threadIdx.x;
-  ma.warpid_tb = uniqe_threadId / 32;
+  int unique_threadId = threadIdx.z * blockDim.y * blockDim.x +
+                        threadIdx.y * blockDim.x + threadIdx.x;
+  ma.warpid_tb = unique_threadId / 32;
 
   ma.cta_id_x = cta.x;
   ma.cta_id_y = cta.y;
@@ -71,20 +88,26 @@ extern "C" __device__ __noinline__ void instrument_inst(
   ma.numSrcs = srcNum;
   ma.active_mask = active_mask;
   ma.predicate_mask = predicate_mask;
-  ma.PredDst = predDstReg;
-  ma.PredSrcs[0] = predSrc1;
-  ma.PredSrcs[1] = predSrc2;
-  ma.PredSrcs[2] = predSrc3;
-  ma.PredSrcs[3] = predSrc4;
-  ma.PredSrcs[4] = predSrc5;
-  ma.numPredSrcs = predSrcNum;
+
+  /* unpack predicate info from packed int32_t */
+  {
+    int32_t raw = pred_info_packed;
+    int32_t d = raw & 0xF; raw >>= 4;
+    ma.PredDst = (d == 0xF) ? -1 : d;
+    int32_t n = raw & 0xF; raw >>= 4;
+    ma.numPredSrcs = n;
+    for (int i = 0; i < MAX_SRC; i++) {
+      int32_t s = raw & 0xF; raw >>= 4;
+      ma.PredSrcs[i] = (s == 0xF) ? -1 : s;
+    }
+  }
   ma.sm_id = get_smid();
 
   /* first active lane pushes information on the channel */
   if (first_laneid == laneid) {
     ChannelDev *channel_dev = (ChannelDev *)pchannel_dev;
     channel_dev->push(&ma, sizeof(inst_trace_t));
-    atomicAdd((unsigned long long *)ptotal_dynamic_instr_counter, 1);
-    atomicAdd((unsigned long long *)preported_dynamic_instr_counter, 1);
+    atomicAdd((unsigned long long *)&ts->total_dynamic_instr_counter, 1);
+    atomicAdd((unsigned long long *)&ts->reported_dynamic_instr_counter, 1);
   }
 }

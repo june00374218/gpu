@@ -56,12 +56,10 @@ struct inst_trace_t {
   std::string opcode;
   unsigned reg_srcs_num;
   unsigned reg_src[MAX_SRC];
+  int pred_dst;
+  unsigned pred_srcs_num;
+  int pred_src[MAX_SRC];
   inst_memadd_info_t *memadd_info;
-
-  // Predicate register info (v4 format)
-  int pred_dst;           // predicate destination register (0-7 for P0-P7, -1 if none)
-  unsigned pred_srcs_num; // number of predicate source registers
-  int pred_src[MAX_SRC];  // predicate source registers (0-7 for P0-P7)
 
   bool parse_from_string(std::string trace, unsigned tracer_version);
 
